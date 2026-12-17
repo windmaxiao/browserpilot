@@ -168,6 +168,21 @@ def serialize_snapshot(
     }
     if truncated:
         data["elements_truncated"] = True
+    if getattr(snapshot, "incomplete", False):
+        data["incomplete"] = True
+    if getattr(snapshot, "dialogs", None):
+        dialogs = [
+            {
+                "type": str(d.get("type", "")),
+                "message": _truncate(str(d.get("message", "")), max_text_length),
+                "policy": str(d.get("policy", "")),
+                "handled": bool(d.get("handled", False)),
+            }
+            for d in snapshot.dialogs[-5:]
+            if isinstance(d, dict)
+        ]
+        if dialogs:
+            data["dialogs"] = dialogs
     page_texts = [el.text for el in snapshot.texts if el.text][:max_text_elements]
     if page_texts:
         data["page_text"] = [_truncate(t, max_text_length) for t in page_texts]

@@ -130,6 +130,25 @@ class TestSerializeSnapshot:
         ])
         assert serialize_snapshot(snap) == serialize_snapshot(snap)
 
+    def test_serializes_dialogs_and_incomplete_flag(self):
+        """N1 & #62：Snapshot.dialogs（截断至最近 5 条）与 incomplete 标记进入模型视图。"""
+        dialogs = [
+            {"type": "confirm", "message": f"弹窗{i}-" + "x" * 30, "policy": "auto_accept", "handled": True}
+            for i in range(7)
+        ]
+        snap = Snapshot(
+            title="测试页",
+            url="https://example.com",
+            dialogs=dialogs,
+            incomplete=True,
+        )
+        data = serialize_snapshot(snap, max_text_length=10)
+        assert data["incomplete"] is True
+        assert len(data["dialogs"]) == 5
+        assert data["dialogs"][0]["message"].startswith("弹窗2-")
+        assert "(truncated)" in data["dialogs"][0]["message"]
+        assert data["dialogs"][-1]["handled"] is True
+
 
 class TestSanitizeUrl:
     def test_removes_fragment(self):

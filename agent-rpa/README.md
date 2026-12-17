@@ -119,8 +119,7 @@ agent-rpa/
 │   ├── llm_agent_demo.py   # LLM Agent 自由模式 Demo —— 本地搜索页（LLMPlanner）
 │   ├── llm_baidu_demo.py   # LLM Agent 两阶段 Demo —— 真实百度（TaskPlanner）
 │   ├── check_llm_connectivity.py  # 国内大模型预设连通性测试
-│   ├── search_page.html    # 本地确定性搜索页（agent_demo 使用）
-│   └── ex_robot/ydgx/      # 业务示例（LLM 局部辅助：登录/跳转/菜单导航 + 多层 iframe + 失败回退，不入 git）
+│   └── search_page.html    # 本地确定性搜索页（agent_demo 使用）
 │
 └── tests/                  # 16 个文件，400+ 个用例
     ├── test_action.py                    # Action Schema + 参数校验
@@ -293,7 +292,7 @@ Agent 每步 → _record_step() → HistoryMemory（滚动摘要 + 窗口）
 - **失效恢复** — frame 导航/重建后旧路径作废，需重新 `observe()` 解析 `target_id`；模型上下文不含 selector / frame\_path（只暴露 `target_id`）。
 - **测试** — 真实 Playwright Chromium 三层 iframe fixture（`tests/test_snapshot_frame.py`），覆盖递归提取、frame\_path 生成、重复 id 消歧、主页面零回归。
 
-**可点击文本识别（V1.0 子计划 A 增强）** — `p/span/div/li/td/label` 带交互属性（`onclick`/`gcode`/`data-source`/`data-id`/`data-code`/`data-action`、`role=link|button`）或 `cursor:pointer`（排除 `div`/`td` 布局容器）的文本元素并入 `buttons` 交互元素，每帧上限 50。解决 ERP 系统用 `div/span/p` 充当点击入口、Snapshot 只见文本而 LLM 无法点击的问题（如 ydgx 应用中心「集团统建应用」「财务共享」入口）。
+**可点击文本识别（V1.0 子计划 A 增强）** — `p/span/div/li/td/label` 带交互属性（`onclick`/`gcode`/`data-source`/`data-id`/`data-code`/`data-action`、`role=link|button`）或 `cursor:pointer`（排除 `div`/`td` 布局容器）的文本元素并入 `buttons` 交互元素，每帧上限 50。解决企业后台常用 `div/span/p` 充当点击入口、Snapshot 只见文本而 LLM 无法点击的问题。
 
 ## 快速开始
 

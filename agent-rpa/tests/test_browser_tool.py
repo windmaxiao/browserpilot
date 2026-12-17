@@ -32,6 +32,7 @@ def make_page_mock():
     # 真实 Playwright 的 on 是同步注册；用同步 MagicMock 避免 AsyncMock 产生
     # "coroutine was never awaited" 警告。
     page.on = MagicMock()
+    page.remove_listener = MagicMock()
     # _page_fingerprint 跨 frame 遍历（#5），Mock 仅主页面一个 frame
     page.frames = [page]
     return page, locator
@@ -625,3 +626,56 @@ class TestSubscribeUnsubscribe:
         mgr.switch_page(MagicMock())
         assert len(calls_a) == 0
         assert len(calls_b) == 1  # 只移除指定的那个
+
+
+# ═══════════════════════════════════════════════════════════════
+# 待解决问题 #63：BrowserTool dialog 监听注销与幂等去重
+# ═══════════════════════════════════════════════════════════════
+
+class TestDialogLifecycle:
+    """BrowserTool.close()/dispose() 注销监听及多实例幂等（#63）"""
+
+    @pytest.mark.asyncio
+    async def test_close_removes_dialog_listener_and_stops_handling(self):
+        page, _ = make_page_mock()
+        tool = BrowserTool(page)
+        handler = page.on.call_args[0][1]
+
+        tool.close()
+        page.remove_listener.assert_called_once_with("dialog", handler)
+
+        # 关闭后即使回调仍被触发也应静默忽略
+        dialog = _FakeDialog(type="alert", message="已关闭")
+        await handler(dialog)
+        assert dialog.accepted is False
+        assert tool.dialogs() == []
+
+    @pytest.mark.asyncio
+    async def test_multiple_tools_on_same_page_handle_dialog_once(self):
+        page, _ = make_page_mock()
+        t1 = BrowserTool(page)
+        t2 = BrowserTool(page)
+        h1 = page.on.call_args_list[0][0][1]
+        h2 = page.on.call_args_list[1][0][1]
+
+        dialog = _FakeDialog(type="confirm", message="确认?")
+        await h1(dialog)
+        await h2(dialog)
+
+        assert dialog.accepted is True
+        assert len(t1.dialogs()) == 1
+        assert len(t2.dialogs()) == 0  # 第二个 handler 幂等短路
+
+    def test_browser_manager_create_tool_closes_previous_tool(self):
+        from agent.browser.playwright import BrowserManager
+
+        mgr = BrowserManager()
+        page, _ = make_page_mock()
+        mgr._page = page
+
+        t1 = mgr.create_tool()
+        t2 = mgr.create_tool()
+
+        page.remove_listener.assert_called_once_with("dialog", t1._handle_dialog)
+        assert t1._closed is True
+        assert t2._closed is False

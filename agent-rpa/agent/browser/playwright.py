@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import time
+import weakref
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -22,7 +23,11 @@ from loguru import logger
 from playwright.async_api import Page, Playwright, async_playwright
 
 from agent.schema.observation import Observation
-from agent.schema.snapshot import ElementInfo, Snapshot
+
+
+# 全局已处理 dialog 集合（弱引用，无内存泄漏）：多个 BrowserTool 共用同一 Page 时，
+# 第一个触发的 handler 同步标记已处理，后续叠加 handler 立即短路（待解决问题 #63）。
+_HANDLED_DIALOGS: weakref.WeakSet = weakref.WeakSet()
 
 
 class BrowserTool:
@@ -69,21 +74,77 @@ class BrowserTool:
         # 待解决问题 #50：记录本次会话出现的 JS 弹窗（dialog），SnapshotGenerator
         # 经 dialog_provider 读取后填充 Snapshot.dialogs 供 Planner 感知。
         self._dialogs: list[dict] = []
-        # only 注册一次（构造时 page 已就绪），页面切换由 BrowserManager 保证
-        page.on("dialog", self._handle_dialog)
+        self._closed = False
+        self._dialog_page: Optional[Page] = None
+        self._attach_dialog_listener(page)
         logger.debug("BrowserTool 创建 | URL: {}", page.url)
+
+    def _attach_dialog_listener(self, page: Optional[Page]) -> None:
+        """在目标 Page 上注册 dialog 监听（先注销旧 Page 监听，避免重复叠加，#63）。"""
+        if page is None or page is self._dialog_page:
+            return
+        self._detach_dialog_listener()
+        on_fn = getattr(page, "on", None)
+        if callable(on_fn):
+            try:
+                res = on_fn("dialog", self._handle_dialog)
+                if asyncio.iscoroutine(res):
+                    res.close()
+                self._dialog_page = page
+            except Exception as e:
+                logger.debug("注册 dialog 监听失败: {}", e)
+
+    def _detach_dialog_listener(self) -> None:
+        """注销当前已注册的 dialog 监听（待解决问题 #63）。"""
+        page = self._dialog_page
+        if page is None:
+            return
+        self._dialog_page = None
+        remove_fn = getattr(page, "remove_listener", None)
+        if callable(remove_fn):
+            try:
+                res = remove_fn("dialog", self._handle_dialog)
+                if asyncio.iscoroutine(res):
+                    res.close()
+            except Exception as e:
+                logger.debug("注销 dialog 监听失败: {}", e)
+
+    def close(self) -> None:
+        """释放 BrowserTool 持有的事件监听（幂等，待解决问题 #63）。"""
+        if self._closed:
+            return
+        self._closed = True
+        self._detach_dialog_listener()
+
+    def dispose(self) -> None:
+        """close() 的语义别名（待解决问题 #63）。"""
+        self.close()
 
     def dialogs(self) -> list[dict]:
         """返回本次会话已出现的 JS 弹窗记录（待解决问题 #50）。"""
         return list(self._dialogs)
 
     async def _handle_dialog(self, dialog) -> None:
-        """JS 弹窗统一入口（待解决问题 #50）：按策略处理并记录。
+        """JS 弹窗统一入口（待解决问题 #50 / #63）：按策略处理并记录。
 
         原始 Playwright 未注册监听时，alert/confirm/beforeunload 会被默认自动
         关闭（confirm 按「取消」处理），「点击删除→确认」类流程可能静默走错分支；
-        悬挂的 dialog 还会导致后续动作超时。此处按可配置策略显式 accept/dismiss。
+        悬挂的 dialog 还会导致后续动作超时。此处按可配置策略显式 accept/dismiss，
+        并对已关闭 Tool 或被其他 handler 抢先处理的同一 dialog 幂等短路。
         """
+        if self._closed:
+            return
+        try:
+            if dialog in _HANDLED_DIALOGS:
+                return
+            _HANDLED_DIALOGS.add(dialog)
+        except TypeError:
+            if getattr(dialog, "_bp_handled", False):
+                return
+            try:
+                setattr(dialog, "_bp_handled", True)
+            except Exception:
+                pass
         d_type = dialog.type
         d_msg = dialog.message
         info = {"type": d_type, "message": d_msg}
@@ -601,6 +662,7 @@ class BrowserTool:
         except Exception:
             pass
         self._page = page
+        self._attach_dialog_listener(page)
         if self._on_page_changed:
             self._on_page_changed(page)
         title = await self._page.title()
@@ -634,6 +696,7 @@ class BrowserManager:
         self._context = None
         self._page: Optional[Page] = None
         self._page_listeners: list = []
+        self._active_tool: Optional[BrowserTool] = None
         logger.debug("BrowserManager 创建 | headless={} slow_mo={} kwargs={}",
                      headless, slow_mo, launch_kwargs)
 
@@ -728,6 +791,9 @@ class BrowserManager:
         不中断其余资源清理，避免浏览器进程与驱动连接泄漏。
         """
         logger.info("🛑 关闭浏览器...")
+        if self._active_tool is not None:
+            self._active_tool.close()
+            self._active_tool = None
         if self._page:
             try:
                 await self._page.close()
@@ -756,8 +822,14 @@ class BrowserManager:
             raise RuntimeError("浏览器尚未启动，请先调用 start()")
         return self._page
 
-    def create_tool(self) -> BrowserTool:
-        return BrowserTool(self.page, on_page_changed=self.switch_page)
+    def create_tool(self, **kwargs) -> BrowserTool:
+        # 切换新 Tool 时先注销旧 Tool 的 dialog 监听，避免同一 Page 多次 create_tool()
+        # 导致监听器线性叠加与弹窗重复处理（待解决问题 #63）。
+        if self._active_tool is not None:
+            self._active_tool.close()
+        tool = BrowserTool(self.page, on_page_changed=self.switch_page, **kwargs)
+        self._active_tool = tool
+        return tool
 
     def switch_page(self, page: Page) -> None:
         """切换当前活动页面，并通知所有订阅者（如 SnapshotGenerator）。

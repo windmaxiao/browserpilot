@@ -114,6 +114,9 @@ class Snapshot:
     loading: bool = False
     """页面是否处于加载状态"""
 
+    incomplete: bool = False
+    """页面提取是否不完整（如 iframe 加载/JS 提取超时或触发遍历预算，#62）"""
+
     page_type: str = ""
     """页面类型，如 login、table、form、detail"""
 

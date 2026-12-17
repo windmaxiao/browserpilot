@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from typing import Optional
+from typing import Callable, Optional
 
 from loguru import logger
 
@@ -246,6 +246,8 @@ class Agent:
             # 3. 批量执行（同一 Snapshot，逐动作执行/记录）
             failed_obs: Optional[Observation] = None
             for action in actions:
+                if self._current_step >= self._max_steps:
+                    break
                 self._current_step += 1
                 step = self._current_step
 
@@ -323,7 +325,7 @@ class Agent:
                 # 3.4 循环检测：连续等待且页面无变化 → 任务停滞，提前终止
                 # M4：仅对声明启用停滞检测的规划器生效（规则型自行控制等待次数）
                 if (
-                    getattr(self._planner, "stagnation_detection", True)
+                    getattr(self._active_planner, "stagnation_detection", True)
                     and final_action.action == "wait"
                     and not observation.page_changed
                 ):
@@ -486,10 +488,17 @@ class Agent:
                 "📝 [Step {}/{}] 规划动作（当前: {}）...",
                 self._current_step, len(queue), current.description,
             )
-            action = await self._planner.plan_step(
-                snapshot, goal, self._memory.context_entries(),
-                steps=queue.steps(), current_index=queue.index,
-            )
+            plan_step = getattr(self._active_planner, "plan_step", None)
+            if plan_step is not None:
+                action = await self._safe_plan(
+                    plan_step(
+                        snapshot, goal, self._memory.context_entries(),
+                        steps=queue.steps(), current_index=queue.index,
+                    ),
+                    label="plan_step",
+                )
+            else:
+                action = None
 
             if action is None:
                 logger.warning("⚠️  [Step {}] 无法规划出有效动作", self._current_step)
@@ -723,13 +732,13 @@ class Agent:
     def _notify_planner_result(
         self, action: Action, observation: Observation,
     ) -> None:
-        """反馈动作执行结果给 Planner（待解决问题 #1）。
+        """反馈动作执行结果给当前激活的 Planner（待解决问题 #1 / #56）。
 
         状态型规划器（RuleBasedPlanner）据此在动作失败时回滚乐观置位，
         避免下一轮规划跳过失败步骤或误判任务完成；对不支持该接口的
         Planner（基类 no-op / LLM 规划器）无副作用。
         """
-        notify = getattr(self._planner, "on_action_result", None)
+        notify = getattr(self._active_planner, "on_action_result", None)
         if notify is None:
             return
         try:
@@ -808,14 +817,17 @@ class Agent:
             logger.info("✅ [Step {}] 机械重试成功", step)
             return retry, action
 
-        # 3. Reflection：让 Planner 分析失败原因并给出替代动作
+        # 3. Reflection：让当前激活的 Planner 分析失败原因并给出替代动作
         logger.warning("🔁 [Step {}] 机械重试仍失败: {} → 进入 Reflection", step, retry.error)
-        reflect_fn = getattr(self._planner, "reflect", None)
+        reflect_fn = getattr(self._active_planner, "reflect", None)
         if reflect_fn is None:
             logger.warning("⚠️  [Step {}] Planner 不支持 Reflection，放弃该步", step)
             return retry, action
-        reflect_action = await reflect_fn(
-            snapshot, self._goal, self._memory.context_entries(), action, retry.error or ""
+        reflect_action = await self._safe_plan(
+            reflect_fn(
+                snapshot, self._goal, self._memory.context_entries(), action, retry.error or ""
+            ),
+            label="reflect",
         )
         if reflect_action is None:
             logger.warning("⚠️  [Step {}] Reflection 无替代动作，放弃该步", step)

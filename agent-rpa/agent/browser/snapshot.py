@@ -167,6 +167,7 @@ class SnapshotGenerator:
         self,
         page: Page,
         frame_load_timeout: int = 2000,
+        extract_timeout: int = 10000,
         max_frames: int = 20,
         max_depth: int = 5,
         frame_time_budget: float = 30.0,
@@ -174,9 +175,13 @@ class SnapshotGenerator:
     ):
         self._page = page
         self._element_counter = 0
+        self._incomplete = False
         # V1.0 #5：子 frame 加载等待超时（毫秒），延迟加载帧超时即跳过
         # 深嵌套 iframe（如多层 SAP）加载慢时可调大，避免观察时漏帧
         self._frame_load_timeout = frame_load_timeout
+        # 待解决问题 #62：批量 JS 元素提取的独立超时（毫秒，默认 10s），
+        # 与子帧加载等待 frame_load_timeout 解耦，避免大页面提取超过 2s 时静默空帧。
+        self._extract_timeout = max(1, extract_timeout)
         # 待解决问题 #6：帧遍历预算。SAP 类 5 层大页面最坏耗时 = 帧数×单帧超时，
         # 无上界会复现 500s+ 卡死。max_frames 限制总遍历帧数、max_depth 限制
         # 递归深度、frame_time_budget 为帧等待累计墙钟预算（秒），超预算立即停止
@@ -201,6 +206,7 @@ class SnapshotGenerator:
         start = time.time()
         # element_id 仅在单次 Snapshot 内有效，每次生成前重置（V0.2 计划 2.1）
         self._element_counter = 0
+        self._incomplete = False
         try:
             title, url = await self._main_title_url()
             # 遍历所有 frame scope（主页面 + 嵌套 iframe），每层各提取元素
@@ -233,7 +239,7 @@ class SnapshotGenerator:
             # 页面已被关闭（用户手动关闭 / 弹窗跳转）时不崩溃，返回空 Snapshot。
             # 上层可通过 loading=True + 空元素识别，并交由 Agent 循环检测优雅收尾。
             logger.warning("⚠️ Snapshot 生成失败（页面可能已关闭）: {}", e)
-            return Snapshot(title="", url="", loading=True)
+            return Snapshot(title="", url="", loading=True, incomplete=True)
 
         elapsed = time.time() - start
         logger.info(
@@ -252,6 +258,7 @@ class SnapshotGenerator:
             selects=selects,
             dialogs=self._collect_dialogs(),
             loading=loading,
+            incomplete=self._incomplete,
         )
 
     def _collect_dialogs(self) -> list[dict]:
@@ -304,6 +311,7 @@ class SnapshotGenerator:
         scopes.append((frame, frame_path))
         # 帧数上限：超过 max_frames 不再继续深入（主帧已计入，故预扣 1）
         if self._frames_seen + 1 >= self._max_frames:
+            self._incomplete = True
             logger.warning(
                 "帧遍历超上限（max_frames={}）中止，未遍历全部帧",
                 self._max_frames,
@@ -311,6 +319,7 @@ class SnapshotGenerator:
             return
         # 深度上限：避免恶意无限嵌套 iframe
         if depth >= self._max_depth:
+            self._incomplete = True
             logger.warning(
                 "帧遍历超深度上限（max_depth={}）中止", self._max_depth,
             )
@@ -332,6 +341,7 @@ class SnapshotGenerator:
             self._frames_seen += 1
             # 时间预算：帧等待（含成功与失败）累计墙钟，超过后停止深入
             if self._frame_wait_total >= self._frame_time_budget:
+                self._incomplete = True
                 logger.warning(
                     "帧等待累计超时间预算 {:.1f}s，中止深入",
                     self._frame_time_budget,
@@ -351,6 +361,7 @@ class SnapshotGenerator:
                 self._frame_wait_total += time.time() - t_wait
             except Exception as e:
                 self._frame_wait_total += time.time() - t_wait
+                self._incomplete = True
                 logger.warning(
                     "iframe 加载等待超时/失败，跳过该帧 | path={} | 等待 {:.2f}s | err={}",
                     frame_path + (seg,), time.time() - t_wait, e,
@@ -527,14 +538,15 @@ class SnapshotGenerator:
                 await self._extract_selects(scope, frame_path),
             )
         try:
-            # 待解决问题 #6：批量提取的 evaluate 也包 wait_for —— 帧级加载等待有
-            # 超时兜底，但执行层的 CDP 调用若无拦截，恶意/异常页可令其挂起拖垮整次
-            # Observe。用与 frame_load_timeout 同源的超时（毫秒），超时按空帧返回。
+            # 待解决问题 #6 / #62：批量提取使用独立 extract_timeout（默认 10s），
+            # 与子帧加载等待 frame_load_timeout 解耦；超时后标记 Snapshot.incomplete=True，
+            # 避免大页面静默缺失元素却无上层感知。
             data = await asyncio.wait_for(
                 scope.evaluate(self._EXTRACT_JS),
-                timeout=self._frame_load_timeout / 1000,
+                timeout=self._extract_timeout / 1000,
             ) or {}
         except Exception as e:
+            self._incomplete = True
             logger.warning(
                 "批量提取失败/超时，该帧返回空 | path={} | err={}",
                 frame_path, e,

@@ -227,10 +227,16 @@ __marimo__/
 .streamlit/secrets.toml
 
 # 开发文档 / 临时笔记
+AGENTS.md
+Agentic_RPA_项目规划_V0.1.md
 待解决问题.md
 项目解释.md
-V0.3开发计划.md
+项目迭代建议.md
 V0.2开发计划.md
+V0.3开发计划.md
+V0.5开发计划.md
+V1.0开发计划.md
+V1.1开发计划.md
 .gitignore
 v0.1项目评审.md
 agent-rpa/examples/ex_robot/

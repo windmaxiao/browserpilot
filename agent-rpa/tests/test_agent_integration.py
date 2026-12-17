@@ -1209,3 +1209,217 @@ async def test_recovery_pause_configurable():
     # 恢复路径被触发（back 被调用）且任务能继续到 done
     tool.back.assert_awaited()
     assert obs.success is True
+
+
+# ═══════════════════════════════════════════════════════════════
+# P0 回归：#56（降级状态转发）、#57（_safe_plan）、#64（Callable）、#66（批内 max_steps）
+# ═══════════════════════════════════════════════════════════════
+
+def test_agent_init_type_hints_resolvable():
+    """#64：Agent.__init__ 的类型注解可被 get_type_hints 正常解析（Callable 已导入）。"""
+    from typing import get_type_hints
+
+    hints = get_type_hints(Agent.__init__)
+    assert "human_in_the_loop" in hints
+
+
+@pytest.mark.asyncio
+async def test_fallback_rule_planner_receives_on_action_result_rollback():
+    """#56：降级到 RuleBasedPlanner 后，点击失败应回调 on_action_result 回滚，不得误判 done。"""
+    from agent.core.planner import RuleBasedPlanner
+
+    snap = Snapshot(
+        title="登录页",
+        url="https://example.com/login",
+        buttons=[ElementInfo(text="登录", element_id="e1", tag="button",
+                             element_type="button", selector="#login-btn")],
+    )
+    observer = MagicMock()
+    observer.observe = AsyncMock(return_value=snap)
+    observer.observe_simplified = AsyncMock(return_value={})
+
+    main_planner = _AlwaysFailPlanner()
+    fallback = RuleBasedPlanner()
+    tool = MagicMock()
+    tool.current_url = "https://example.com/login"
+    tool.current_title = AsyncMock(return_value="登录页")
+    # 前 2 次点击失败（首次 + 机械重试），触发回滚；恢复（back）失败后下一轮重新点击；
+    # 实际上第 2 轮点击成功，随后才 done。
+    tool.click = AsyncMock(side_effect=[
+        Observation.fail("瞬时遮挡"),
+        Observation.fail("仍遮挡"),
+        Observation.ok(url="https://example.com/home", page_changed=True),
+    ])
+    tool.back = AsyncMock(return_value=Observation.ok())
+    tool.refresh = AsyncMock(return_value=Observation.fail("不可刷新"))
+
+    agent = Agent(
+        observer, main_planner, Executor(tool),
+        max_steps=10, recovery_pause=0.0,
+        fallback_planner=fallback, fallback_after_failures=1,
+    )
+    obs = await agent.run("打开 https://example.com/login 点击 登录")
+    assert obs.success is True
+    # 至少点击了 3 次（首次失败 + 机械重试失败 → 回滚后第 2 轮重新点击并成功）
+    assert tool.click.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_fallback_stagnation_detection_false_respected():
+    """#56：降级到 stagnation_detection=False 的兜底 Planner 时，连续 2 次 wait 不应提前截断。"""
+    class _WaitFallbackPlanner:
+        stagnation_detection = False
+
+        def __init__(self):
+            self.calls = 0
+
+        async def plan_batch(self, snapshot, goal, history):
+            self.calls += 1
+            if self.calls <= 3:
+                return [Action(action="wait", params={"ms": 1})]
+            return [done("等到了")]
+
+    snap = Snapshot(title="加载页", url="https://example.com")
+    observer = MagicMock()
+    observer.observe = AsyncMock(return_value=snap)
+    observer.observe_simplified = AsyncMock(return_value={})
+
+    tool = MagicMock()
+    tool.current_url = "https://example.com"
+    tool.current_title = AsyncMock(return_value="加载页")
+    tool.wait = AsyncMock(return_value=Observation.ok(page_changed=False))
+
+    agent = Agent(
+        observer, _AlwaysFailPlanner(), Executor(tool), max_steps=10,
+        fallback_planner=_WaitFallbackPlanner(), fallback_after_failures=1,
+    )
+    obs = await agent.run("等待")
+    assert obs.success is True
+    assert tool.wait.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_fallback_reflect_invoked_on_failure():
+    """#56：降级后动作失败应调用兜底 Planner 的 reflect 而非主 Planner 的 reflect。"""
+    class _MainWithReflect(_AlwaysFailPlanner):
+        def __init__(self):
+            super().__init__()
+            self.reflect_calls = 0
+
+        async def reflect(self, snapshot, goal, history, action, error):
+            self.reflect_calls += 1
+            return None
+
+    class _FallbackWithReflect:
+        def __init__(self):
+            self.reflect_calls = 0
+
+        async def plan_batch(self, snapshot, goal, history):
+            return [Action(action="click", params={"selector": "#bad"})]
+
+        async def reflect(self, snapshot, goal, history, action, error):
+            self.reflect_calls += 1
+            return done("反思收尾")
+
+    snap = Snapshot(title="测试页", url="https://example.com")
+    observer = MagicMock()
+    observer.observe = AsyncMock(return_value=snap)
+    observer.observe_simplified = AsyncMock(return_value={})
+
+    main_p = _MainWithReflect()
+    fb_p = _FallbackWithReflect()
+    tool = MagicMock()
+    tool.current_url = "https://example.com"
+    tool.current_title = AsyncMock(return_value="测试页")
+    tool.click = AsyncMock(return_value=Observation.fail("点不到"))
+
+    agent = Agent(
+        observer, main_p, Executor(tool), max_steps=5,
+        fallback_planner=fb_p, fallback_after_failures=1,
+    )
+    obs = await agent.run("目标")
+    assert fb_p.reflect_calls >= 1
+    assert main_p.reflect_calls == 0
+    assert obs.is_error
+
+
+@pytest.mark.asyncio
+async def test_step_mode_plan_step_exception_caught_by_safe_plan():
+    """#57：步骤模式下 plan_step 抛异常不应击穿 run()，应返回失败 Observation。"""
+    from agent.core.planner import TaskStep
+
+    class _CrashingStepPlanner:
+        async def decompose(self, goal):
+            return [TaskStep(description="点登录", kind="action")]
+
+        async def plan_step(self, snapshot, goal, history, *, steps=None, current_index=None):
+            raise RuntimeError("llm exploded")
+
+    snap = Snapshot(title="登录", url="https://example.com")
+    observer = MagicMock()
+    observer.observe = AsyncMock(return_value=snap)
+    observer.observe_simplified = AsyncMock(return_value={})
+
+    agent = Agent(observer, _CrashingStepPlanner(), Executor(MagicMock()), max_steps=5)
+    obs = await agent.run("登录")
+    assert obs.is_error
+    assert "无法规划" in obs.error
+
+
+@pytest.mark.asyncio
+async def test_reflect_exception_caught_by_safe_plan():
+    """#57：reflect 抛异常不应击穿 run()，应降级为动作失败走恢复/中止路径。"""
+    class _CrashingReflectPlanner(_PlannerStub):
+        async def reflect(self, snapshot, goal, history, action, error):
+            raise RuntimeError("reflect exploded")
+
+    snap = Snapshot(title="测试页", url="https://example.com")
+    observer = MagicMock()
+    observer.observe = AsyncMock(return_value=snap)
+    observer.observe_simplified = AsyncMock(return_value={})
+
+    planner = _CrashingReflectPlanner([Action(action="click", params={"selector": "#bad"})])
+    tool = MagicMock()
+    tool.current_url = "https://example.com"
+    tool.click = AsyncMock(return_value=Observation.fail("点不到"))
+
+    agent = Agent(observer, planner, Executor(tool), max_steps=5, max_recoveries=0)
+    obs = await agent.run("目标")
+    assert obs.is_error
+    assert "点不到" in obs.error
+
+
+@pytest.mark.asyncio
+async def test_batch_execution_respects_max_steps():
+    """#66：批量规划返回多于 max_steps 的动作时，不得越界执行。"""
+    class _BigBatchPlanner:
+        async def plan_batch(self, snapshot, goal, history):
+            return [
+                Action(action="click", target_id=f"e{i}", params={"selector": f"#b{i}"})
+                for i in range(5)
+            ]
+
+    snap = Snapshot(
+        title="表单",
+        url="https://example.com",
+        buttons=[
+            ElementInfo(text=f"按钮{i}", element_id=f"e{i}", tag="button",
+                        element_type="button", selector=f"#b{i}")
+            for i in range(5)
+        ],
+    )
+    observer = MagicMock()
+    observer.observe = AsyncMock(return_value=snap)
+    observer.observe_simplified = AsyncMock(return_value={})
+
+    tool = MagicMock()
+    tool.current_url = "https://example.com"
+    tool.current_title = AsyncMock(return_value="表单")
+    tool.click = AsyncMock(return_value=Observation.ok(page_changed=False))
+
+    agent = Agent(observer, _BigBatchPlanner(), Executor(tool), max_steps=2)
+    obs = await agent.run("批量点击")
+    assert obs.is_error
+    assert "超出最大步数限制" in obs.error
+    assert agent.current_step == 2
+    assert tool.click.await_count == 2

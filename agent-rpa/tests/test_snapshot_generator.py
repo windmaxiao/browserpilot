@@ -8,7 +8,7 @@ SnapshotGenerator 单元测试（V0.2 阶段 A3）
 使用 Mock Page，不启动真实浏览器。
 """
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -279,3 +279,61 @@ async def test_generate_dialogs_ignores_provider_errors():
 
 def _raising_dialog_provider():
     raise RuntimeError("provider down")
+
+
+# ═══════════════════════════════════════════════════════════════
+# 待解决问题 #62：extract_timeout 与 frame_load_timeout 解耦 + incomplete 标记
+# ═══════════════════════════════════════════════════════════════
+
+@pytest.mark.asyncio
+async def test_extract_timeout_decoupled_from_frame_load_timeout():
+    """#62：frame_load_timeout 很小（10ms）时，批量 JS 提取仍按 extract_timeout 完整返回。"""
+    import asyncio
+    from playwright.async_api import Frame, Page
+
+    page = MagicMock(spec=Page)
+    page.title = AsyncMock(return_value="慢提取页")
+    page.url = "https://example.com"
+    page.main_frame = MagicMock(spec=Frame)
+    page.main_frame.query_selector_all = AsyncMock(return_value=[])
+
+    async def slow_eval(script):
+        await asyncio.sleep(0.05)  # 50ms > frame_load_timeout(10ms)，但 < extract_timeout(1000ms)
+        return {
+            "buttons": [{"tag": "button", "text": "提交", "visible": True, "attrs": {}}],
+            "clickables": [], "inputs": [], "links": [], "texts": [], "selects": [],
+        }
+
+    page.main_frame.evaluate = slow_eval
+    page.evaluate = AsyncMock(return_value=False)
+
+    sg = SnapshotGenerator(page, frame_load_timeout=10, extract_timeout=1000)
+    snap = await sg.generate()
+    assert snap.incomplete is False
+    assert len(snap.buttons) == 1
+    assert snap.buttons[0].text == "提交"
+
+
+@pytest.mark.asyncio
+async def test_extract_timeout_marks_snapshot_incomplete():
+    """#62：批量 JS 提取超过 extract_timeout 时，Snapshot.incomplete 标记为 True。"""
+    import asyncio
+    from playwright.async_api import Frame, Page
+
+    page = MagicMock(spec=Page)
+    page.title = AsyncMock(return_value="超时页")
+    page.url = "https://example.com"
+    page.main_frame = MagicMock(spec=Frame)
+    page.main_frame.query_selector_all = AsyncMock(return_value=[])
+
+    async def hung_eval(script):
+        await asyncio.sleep(0.2)
+        return {}
+
+    page.main_frame.evaluate = hung_eval
+    page.evaluate = AsyncMock(return_value=False)
+
+    sg = SnapshotGenerator(page, extract_timeout=10)
+    snap = await sg.generate()
+    assert snap.incomplete is True
+    assert snap.buttons == []
